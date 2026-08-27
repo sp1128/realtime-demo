@@ -518,6 +518,11 @@ let scheduledMs = 0;         // 当前这轮回复已排进播放队列的音频
 // 已经排进声卡、还没出耳朵的那一截也要停住并攒着——
 // 以前只扣新分片、已排期的继续播，客户会觉得"根本打不断"。
 let playPaused = false;
+// 待确认打断期间只压低音量、不停播（见 pausePlayback 的说明）
+let playDucked = false;
+// 压到多低。0.18 大约 -15dB：对方明显听得出 AI"收声了"，
+// 但误报时不会出现整整一秒的空白
+const DUCK_LEVEL = 0.18;
 const pausedChunks = [];
 
 // TTS 的 PCM 已经发完，等声卡队列播干。干了就告诉服务端：这一轮真正说完了
@@ -655,24 +660,30 @@ function stopSources(keepLeftover) {
   else pausedChunks.length = 0;
 }
 
-// 怀疑有人插话：先把音量收掉，听感是话说到一半收住，而不是咔地掐断。
-// 淡完再把还没听到的 PCM 扣下来。误报就 resume 接回去。
+// 怀疑有人插话：压低音量，但**继续播**。
+//
+// 原来是直接淡到 0 再等确认（最多 BARGE_CONFIRM_MS）。问题是确认经常失败——
+// ASR 出字比 1 秒的窗口慢，实测一通 1.8 分钟的电话里有 11 次
+// "没凑够字数确认打断"。每一次都是 420ms 淡出 + 半秒多静默 + 80ms 淡回，
+// 听感就是"对方一说响点，AI 就没声了；对方一停，AI 又回来"。
+//
+// 改成压低而不是静音：误报的代价从"整整一秒空白"变成"一秒轻声"，
+// 对方几乎察觉不到；真打断则由 playback.flush 硬停，那条路没变。
+// 压低本身也是个正确的信号——真人被插话时就是先收声。
 function pausePlayback() {
-  if (playPaused) return;
-  playPaused = true;
+  if (playDucked || playPaused) return;
+  playDucked = true;
   sendEvent({ type: "playback.report", playedMs: Math.round(playedMs()) });
-  rampGain(0, FADE_MS);
-  const gen = ++fadeGen;
-  setTimeout(() => {
-    if (gen !== fadeGen || !playPaused) return;
-    // 音量已经收到 0，先不停源。误报就拉回来接着念；确认了等垫话到了再切
-    sendEvent({ type: "playback.report", playedMs: Math.round(playedMs()) });
-  }, FADE_MS + 8);
+  // 收得快一点（120ms 而不是 420ms），对方一开口就该听出 AI 让路了
+  rampGain(DUCK_LEVEL, 120);
+  fadeGen++;
 }
 
-// 误报，接着播。淡出还没停完就只把音量拉回来；已经扣下来的按原顺序补回去
+// 误报，接着播。压低期间音频一直在排队播放，所以只要把音量拉回来；
+// 走老路（真被 pause 过）时还要把扣下来的 PCM 按原顺序补回去
 function resumePlayback() {
-  if (!playPaused) return;
+  if (!playDucked && !playPaused) return;
+  playDucked = false;
   playPaused = false;
   fadeGen++;
   pendingReplace = false;
@@ -683,7 +694,9 @@ function resumePlayback() {
 }
 
 function maybeNotifyPlaybackEnded() {
-  if (!awaitingDrain || playPaused) return;
+  // 压低期间不报"播完了"：这一轮还没定性（可能马上被确认成打断），
+  // 提前上报会让服务端按"正常说完"收尾
+  if (!awaitingDrain || playPaused || playDucked) return;
   if (pausedChunks.length || playSources.size) return;
   if (audioCtx && playCursor > audioCtx.currentTime + 0.05) {
     clearTimeout(drainTimer);
@@ -701,11 +714,19 @@ function maybeNotifyPlaybackEnded() {
 
 // 确认打断：先别把旧声音掐死。垫话音频一到，pushPcm 里再切过去。
 function flushPlayback() {
+  // 打断确认了，先把声音收干净。
+  //
+  // 这里不停源、也不清游标：真正的切换推迟到下一包音频到达时（见 pushPcm 的
+  // pendingReplace），这样中间不会空一截。但正因为不停源，增益必须在这儿归零——
+  // 待确认期间是压低到 DUCK_LEVEL 而不是静音的，不归零的话对方打断成功了
+  // 还会继续听到 AI 小声念完剩下的半句
+  rampGain(0, 80);
   fadeGen++;
   awaitingDrain = false;
   clearTimeout(drainTimer);
   drainTimer = null;
   playPaused = false;
+  playDucked = false;
   pausedChunks.length = 0;
   pendingReplace = true;
   startASAP = true;
@@ -719,6 +740,7 @@ function hardStopPlayback() {
   drainTimer = null;
   stopSources(false);
   playPaused = false;
+  playDucked = false;
   playCursor = 0;
   scheduledMs = 0;
   snapGain(1);
