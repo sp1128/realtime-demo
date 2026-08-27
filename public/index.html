@@ -205,7 +205,7 @@
   <button id="startBtn">开始通话</button>
   <button id="stopBtn" disabled>结束通话</button>
   <button id="testBtn" style="background: #3b82f6; color: #0b1220;">🔊 测试输出</button>
-  <button id="recBtn" style="background: #a855f7; color: #1a0b26;">⏺️ 录制 AI 语音</button>
+  <button id="recBtn" style="background: #a855f7; color: #1a0b26;">⏺️ 录制通话</button>
   <button id="netBtn" style="background: #f59e0b; color: #2a1a00;">📶 测线路</button>
 
   <div style="margin: 12px 0; font-size: 13px; color: #888;">
@@ -1871,9 +1871,9 @@ function stop() {
   running = false;
   stopStatsProbe();
   finishLine();
-  if (recNode) {
+  if (recNodes) {
     finishRecording();
-    recBtn.textContent = "⏺️ 录制 AI 语音";
+    recBtn.textContent = "⏺️ 录制通话";
   }
   if (wasRunning) reportStats();
 
@@ -1910,7 +1910,8 @@ function stop() {
 // 走的路径跟 AI 音频完全一样：<audio> 元素 + setSinkId 到选中的输出设备。
 // 这样能把「输出通不通」和 WebSocket / DeepSeek 完全隔离开单独验证。
 // Float32 采样 -> 16bit 单声道 WAV。测试音和录音共用
-function encodeWav(samples, sampleRate) {
+// samples 是交错排列的（双声道时 L,R,L,R…）
+function encodeWav(samples, sampleRate, channels = 1) {
   const n = samples.length;
   const buf = new ArrayBuffer(44 + n * 2);
   const v = new DataView(buf);
@@ -1923,10 +1924,10 @@ function encodeWav(samples, sampleRate) {
   ascii(12, "fmt ");
   v.setUint32(16, 16, true);
   v.setUint16(20, 1, true); // PCM
-  v.setUint16(22, 1, true); // 单声道
+  v.setUint16(22, channels, true);
   v.setUint32(24, sampleRate, true);
-  v.setUint32(28, sampleRate * 2, true);
-  v.setUint16(32, 2, true);
+  v.setUint32(28, sampleRate * 2 * channels, true); // 字节率
+  v.setUint16(32, 2 * channels, true); // 块对齐
   v.setUint16(34, 16, true);
   ascii(36, "data");
   v.setUint32(40, n * 2, true);
@@ -1948,69 +1949,128 @@ function makeTestWav(seconds, sampleRate) {
   return encodeWav(s, sampleRate);
 }
 
-// ---- 录制 AI 原始语音 ----
-// 直接从播放链路的汇聚点录，位置在进声卡之前，所以录到的是 AI 音频的"出厂状态"。
-// 拿它跟对方实际听到的对比，就能分清是模型本身如此，还是 LINE 传输损耗。
-let recNode = null;
-let recSrc = null;
-let recChunks = [];
+// ---- 录制双方通话 ----
+// 左声道 = 对方，右声道 = AI。分声道而不是混成一路：混了之后两个人同时出声
+// 就分不清谁在说，回声、抢话、打断有没有生效全看不出来——而这些恰恰是
+// 最需要用录音去查的。想听混音版的话，播放器里并一下就行。
+//
+// 取样点都在进声卡之前：
+//   右 = aiGain（AI 语音的汇聚点）+ ambLimiter（环境音，对方听得到，所以要录进去）
+//   左 = micSource（麦克风/线路输入的原始信号，Chrome 的处理已按输入类型决定开关）
+// 所以录到的是"出厂状态"，跟对方实际听到的一比，就能分清损耗是本来如此
+// 还是社交软件那一段造成的。
+let recNodes = null;
+let recL = [];
+let recR = [];
 
 function startRecording() {
-  if (!audioCtx || !aiGain) throw new Error("还没有 AI 音频，请先建立通话");
-  recChunks = [];
-  recSrc = aiGain;
-  recNode = audioCtx.createScriptProcessor(4096, 1, 1);
-  recNode.onaudioprocess = (e) => {
-    recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  if (!audioCtx) throw new Error("还没建立通话");
+  if (!aiGain && !micSource) throw new Error("还没有音频源，请先建立通话");
+  recL = [];
+  recR = [];
+
+  const merger = audioCtx.createChannelMerger(2);
+  const taps = [];
+  const tap = (node, ch) => {
+    if (!node) return;
+    node.connect(merger, 0, ch);
+    taps.push([node, ch]);
   };
+  tap(micSource, 0); // 左：对方
+  tap(aiGain, 1); // 右：AI
+  // 环境音不走 aiGain（见 ambConnectSink 的说明），得单独接一路，
+  // 否则录音里听不到它——而对方是听得到的
+  tap(ambLimiter, 1);
+
+  const proc = audioCtx.createScriptProcessor(4096, 2, 2);
+  proc.onaudioprocess = (e) => {
+    recL.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    recR.push(new Float32Array(e.inputBuffer.getChannelData(1)));
+  };
+  merger.connect(proc);
   // ScriptProcessor 必须连到 destination 才会被驱动。串一个零增益避免真的出声。
   const mute = audioCtx.createGain();
   mute.gain.value = 0;
-  recSrc.connect(recNode);
-  recNode.connect(mute);
+  proc.connect(mute);
   mute.connect(audioCtx.destination);
-  recNode._mute = mute;
+  recNodes = { proc, mute, merger, taps };
 }
 
 function finishRecording() {
-  if (!recNode) return null;
-  recNode.onaudioprocess = null;
+  if (!recNodes) return null;
+  const { proc, mute, merger, taps } = recNodes;
+  proc.onaudioprocess = null;
+  for (const [node, ch] of taps) {
+    try {
+      node.disconnect(merger, 0, ch);
+    } catch (e) {}
+  }
   try {
-    recSrc.disconnect(recNode);
+    merger.disconnect();
   } catch (e) {}
-  recNode.disconnect();
-  recNode._mute.disconnect();
+  proc.disconnect();
+  mute.disconnect();
   // audioCtx 可能马上就要被 stop() 关掉，采样率先取出来
   const rate = audioCtx ? audioCtx.sampleRate : SAMPLE_RATE;
-  recNode = null;
-  recSrc = null;
+  recNodes = null;
 
-  const total = recChunks.reduce((a, c) => a + c.length, 0);
-  if (total === 0) return null;
-  const all = new Float32Array(total);
-  let off = 0;
-  for (const c of recChunks) {
-    all.set(c, off);
-    off += c.length;
+  const total = recL.reduce((a, c) => a + c.length, 0);
+  if (total === 0) {
+    recL = [];
+    recR = [];
+    return null;
   }
-  recChunks = [];
-  return { blob: encodeWav(all, rate), seconds: total / rate };
+  // 交错成 L,R,L,R…
+  const all = new Float32Array(total * 2);
+  let off = 0;
+  for (let k = 0; k < recL.length; k++) {
+    const l = recL[k];
+    const r = recR[k];
+    for (let i = 0; i < l.length; i++) {
+      all[off++] = l[i];
+      all[off++] = r ? r[i] : 0;
+    }
+  }
+  // 两边各自的能量，用来一眼看出是不是有一路根本没录到
+  const rms = (chunks) => {
+    let s = 0, n = 0;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) { s += c[i] * c[i]; n++; }
+    }
+    return n ? Math.sqrt(s / n) : 0;
+  };
+  const dbL = rms(recL), dbR = rms(recR);
+  recL = [];
+  recR = [];
+  return {
+    blob: encodeWav(all, rate, 2),
+    seconds: total / rate,
+    dbL: 20 * Math.log10(dbL || 1e-9),
+    dbR: 20 * Math.log10(dbR || 1e-9),
+  };
 }
 
 const recBtn = document.getElementById("recBtn");
 recBtn.addEventListener("click", () => {
-  if (recNode) {
+  if (recNodes) {
     const out = finishRecording();
-    recBtn.textContent = "⏺️ 录制 AI 语音";
+    recBtn.textContent = "⏺️ 录制通话";
     if (!out) {
-      log("⚠️ 没录到任何音频，AI 期间可能一直没出声");
+      log("⚠️ 没录到任何音频，整段可能双方都没出声");
       return;
     }
+    // 有一路是死的（比如对方那一路接错了设备）在这儿一眼就能看出来
+    log(
+      `   电平 对方 ${out.dbL.toFixed(1)} dBFS / AI ${out.dbR.toFixed(1)} dBFS` +
+        (out.dbL < -70 ? "　⚠️ 对方那一路几乎没信号" : "") +
+        (out.dbR < -70 ? "　⚠️ AI 那一路几乎没信号" : ""),
+      "msg-sys",
+    );
     const url = URL.createObjectURL(out.blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `ai-voice-${new Date().toISOString().replace(/[:.]/g, "-")}.wav`;
-    a.textContent = `💾 点这里下载录音（${out.seconds.toFixed(1)} 秒，无损 WAV）`;
+    a.download = `call-${new Date().toISOString().replace(/[:.]/g, "-")}.wav`;
+    a.textContent = `💾 点这里下载录音（${out.seconds.toFixed(1)} 秒，左=对方 右=AI，无损 WAV）`;
     a.style.color = "#60a5fa";
     logEl.appendChild(a);
     logEl.appendChild(document.createElement("br"));
@@ -2020,7 +2080,7 @@ recBtn.addEventListener("click", () => {
   try {
     startRecording();
     recBtn.textContent = "⏹️ 停止并保存";
-    log("⏺️ 正在录制 AI 原始语音（声卡之前）", "msg-sys");
+    log("⏺️ 正在录制双方通话（声卡之前，左=对方 右=AI）", "msg-sys");
   } catch (e) {
     log("❌ 录制失败: " + e.message);
   }
