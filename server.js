@@ -84,7 +84,7 @@ const TTS_MODEL = process.env.VOLC_TTS_MODEL || "";
 // 设成空字符串就关掉
 const TTS_STYLE =
   process.env.VOLC_TTS_STYLE ??
-  "一直用同一个语气说话，平稳一点，不要有情绪起伏。";
+  "必须一直用同一个语气说话，平稳一点，不要有情绪起伏。";
 
 // 音色 ID，在火山控制台「音色详情」里复制。
 // 音色和模型版本是绑死的：_uranus_bigtts / saturn_ 开头的是 2.0 音色，
@@ -142,6 +142,11 @@ const BARGE_ECHO_MIN_CHARS = Number(process.env.BARGE_ECHO_MIN_CHARS || 5);
 const PREROLL_MS = Number(process.env.PREROLL_MS || 500);
 // ASR 内部静音多久定稿。跟 VAD 对齐，提交时二遍识别的结果才赶得上
 const ASR_END_WINDOW_MS = Number(process.env.ASR_END_WINDOW_MS || 400);
+// AI 说话期间客户出过声、但这句播完时 ASR 还没吐字，最多再等多久。
+// 短句（"不是""可以"）的定稿要等 ASR_END_WINDOW_MS 再加一趟网络往返，
+// 常常比播放结束还晚。不等的话会判成"没人说话"，挂上追问，
+// 等定稿到了追问已经念出去了——听感就是 AI 无视了对方，隔一句才反应
+const ASR_LATE_GRACE_MS = Number(process.env.ASR_LATE_GRACE_MS || 800);
 // 情绪/语速检测。免费，只是在定稿分句上多带几个字段。
 // 关掉的话 LLM 就只看得到文字，听不出客户是不是急了
 const ASR_EMOTION = process.env.ASR_EMOTION !== "false";
@@ -230,6 +235,7 @@ function onClient(client, req) {
   let speaker = TTS_SPEAKER;
   let speakerFromQuery = false;
   let nameRejected = "";
+  let lineIn = false;
   let ttsResource = TTS_RESOURCE_ID;
   let ttsModel = TTS_MODEL;
   let customerName = CUSTOMER_NAME;
@@ -255,6 +261,10 @@ function onClient(client, req) {
     const lg = qs.get("lang");
     if (lg === "en" || lg === "zh") lang = lg;
 
+    // 输入是虚拟声卡/混音这类线路信号时，麦克风里不会有扬声器泄音，
+    // VAD 就不该开回声模式——那个模式会把打断门槛抬到实际打不断
+    if (qs.get("linein") === "1") lineIn = true;
+
     // 字符集按语种分开，跟页面的 calleeOk() 保持一致：
     // 英文称呼带空格和点（Mr. Ye），拿中文那套规则去卡会全军覆没，
     // 结果是静默回落到提示词里的默认名，界面上一点异常都看不出来
@@ -271,7 +281,7 @@ function onClient(client, req) {
   } catch (e) {}
 
   console.log(
-    `${tag} 浏览器已接入（${lang === "en" ? "EN" : "中文"}｜${customerName || "未填称呼"}｜音色 ${speaker} / ${ttsResource}` +
+    `${tag} 浏览器已接入（${lang === "en" ? "EN" : "中文"}｜${customerName || "未填称呼"}｜${lineIn ? "线路输入" : "麦克风"}｜音色 ${speaker} / ${ttsResource}` +
       `${ttsModel ? " / " + ttsModel : ""}），正在连接火山 ASR / TTS…`,
   );
 
@@ -310,6 +320,8 @@ function onClient(client, req) {
     bargeEchoMinChars: BARGE_ECHO_MIN_CHARS,
     prerollMs: PREROLL_MS,
     asrEndWindowMs: ASR_END_WINDOW_MS,
+    asrLateGraceMs: ASR_LATE_GRACE_MS,
+    lineIn,
     asrDetectEmotion: ASR_EMOTION,
     autoGreet: AUTO_GREET,
     greetDelayMs: GREET_DELAY_MS,

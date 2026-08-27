@@ -328,6 +328,10 @@ function b64ToBytes(b64) {
 // 麦克风进来和送去播放都不用自己写重采样，浏览器在设备边界上一次性处理掉。
 let audioCtx = null;
 let micStream = null;
+// 采集的是不是线路信号（虚拟声卡/混音），startCapture() 里算出来。
+// 除了决定要不要关 Chrome 的 AEC/NS/AGC，还要告诉服务端——
+// 线路输入没有扬声器泄音，VAD 不需要开回声模式
+let captureIsLineIn = false;
 let micSource = null;
 let captureNode = null;
 let captureSink = null;
@@ -412,6 +416,9 @@ async function startCapture() {
   // 虚拟声卡/立体声混音是线路信号，Chrome 的 AEC/NS/AGC 会把对方声音削断。
   // 真人麦克风反而需要这三项，不然扬声器里的 AI 声漏进麦，识别又慢又不准。
   const lineIn = /cable|line|stereo\s*mix|混音|虚拟|vb-audio|blackhole/i.test(inputLabel);
+  // 服务端要用它决定 VAD 的回声模式（见 relayUrl 里的 linein 参数）。
+  // startCapture() 在建 WebSocket 之前跑，所以这里存下来 relayUrl 读得到
+  captureIsLineIn = lineIn;
   // 真人麦必须开 AEC：免提时扬声器里的 AI 声会灌进麦，不消回声就会打不断、识别成自己的词。
   // 线路输入（CABLE）反而要关，否则 Chrome 会把对方声音当回声削掉。
   const micAudio = {
@@ -1518,6 +1525,7 @@ function relayUrl() {
   const nm = calleeName.value.trim();
   if (nm) u += `&name=${encodeURIComponent(nm)}`;
   u += `&lang=${currentLang()}`;
+  if (captureIsLineIn) u += "&linein=1";
   return u;
 }
 
