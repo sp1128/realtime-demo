@@ -130,8 +130,12 @@ const VAD_SILENCE_MS = Number(process.env.VAD_SILENCE_MS || 300);
 const VAD_RATIO = Number(process.env.VAD_RATIO || 2.6);
 // 静音之后再等一下再提交，让 ASR 的最后一段结果落地，否则会丢掉最后两三个字
 const COMMIT_DELAY_MS = Number(process.env.COMMIT_DELAY_MS || 150);
-// 确认式打断：VAD 响了之后，最多等多久去确认"真有人在说话"
-const BARGE_CONFIRM_MS = Number(process.env.BARGE_CONFIRM_MS || 1000);
+// 确认式打断：VAD 响了之后，最多等多久去确认"真有人在说话"。
+//
+// 原来是 1000，实测偏紧：一通 1.8 分钟的电话里 11 次触发、一次都没确认成功，
+// 火山 ASR 出字比这个窗口慢。放宽的代价现在也小了——待确认期间是压低到
+// -15dB 继续播，不再是整段静音（见 index.html 的 pausePlayback）
+const BARGE_CONFIRM_MS = Number(process.env.BARGE_CONFIRM_MS || 1600);
 const BARGE_MIN_CHARS = Number(process.env.BARGE_MIN_CHARS || 2);
 // 短于这个长度的转写不做回声比对，一律当成客户真在说话。
 // 选择题抢答（「期货」「股票」）就长在 AI 正念的那句里，一比对就被吃掉
